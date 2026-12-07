@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Branded Apple Pay Sample</title>
+  <style>
+    body { font-family: -apple-system, system-ui, sans-serif; max-width: 540px; margin: 24px auto; padding: 0 16px; color: #1a1a1a; }
+    h1 { font-size: 1.2rem; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .row { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+    input[type=number] { width: 120px; padding: 6px; }
+    .opt { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+    .mark { background: #000; color: #fff; border-radius: 5px; padding: 2px 8px; font-size: 14px; }
+    button { background: #000; color: #fff; border: 0; border-radius: 6px; padding: 10px 20px; font-size: 1rem; cursor: pointer; }
+    button:disabled { opacity: .4; cursor: not-allowed; }
+    pre { background: #f6f6f6; padding: 12px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; word-break: break-all; max-height: 420px; overflow: auto; }
+    .note { font-size: 12px; color: #666; }
+  </style>
+</head>
+<body>
+  <h1>Branded Apple Pay（Apple Pay on BCDC）</h1>
+  <p class="note">PayPal JS SDK v6 / createBasicApplePayOneTimePaymentSession。Safari（iPhone / Mac）で開いてください。</p>
+
+  <div class="card">
+    <div class="row"><label>金額 (JPY)</label><input id="amount" type="number" min="1" step="1" value="100" /></div>
+    <label class="opt"><input type="radio" checked /> <span class="mark"> Pay</span> Apple Pay</label>
+    <button id="pay" disabled>読み込み中...</button>
+  </div>
+
+  <pre id="log"></pre>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const log = (msg, obj) => {
+      $("log").textContent =
+        `[${new Date().toLocaleTimeString()}] ${msg}` +
+        (obj !== undefined ? "\n" + JSON.stringify(obj, null, 2) : "") +
+        "\n\n" + $("log").textContent;
+      console.log(msg, obj ?? "");
+    };
+    const errInfo = (e) => (e && typeof e === "object")
+      ? { name: e.name, message: e.message, code: e.code, ...e }
+      : String(e);
+
+    async function api(path, method = "GET", body) {
+      const res = await fetch(path, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json();
+      if (!res.ok) throw Object.assign(new Error(`${path} ${res.status}`), { data });
+      return data;
+    }
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = src; s.onload = resolve; s.onerror = () => reject(new Error("SDK load failed"));
+        document.head.appendChild(s);
+      });
+    }
+
+    let currentOrderId = null;
+
+    (async () => {
+      try {
+        const { clientToken, env } = await api("/api/client-token");
+        log(`client token 取得 (${env})`);
+
+        await loadScript(env === "live"
+          ? "https://www.paypal.com/web-sdk/v6/core"
+          : "https://www.sandbox.paypal.com/web-sdk/v6/core");
+        log("v6 SDK 読み込み完了");
+
+        const sdk = await window.paypal.createInstance({
+          clientToken,
+          clientMetadataId: crypto.randomUUID(),
+          components: ["applepay-payments"],
+          pageType: "checkout",
+          locale: "ja-JP",
+        });
+        log("createInstance OK");
+
+        try {
+          const m = await sdk.findEligibleMethods({ currencyCode: "JPY" });
+          log("findEligibleMethods applepay", m.isEligible ? m.isEligible("applepay") : m);
+        } catch (e) { log("findEligibleMethods 失敗（続行）", errInfo(e)); }
+
+        if (typeof sdk.createBasicApplePayOneTimePaymentSession !== "function") {
+          throw new Error("createBasicApplePayOneTimePaymentSession がありません");
+        }
+
+        const session = await sdk.createBasicApplePayOneTimePaymentSession({
+          onApprove: async (data) => {
+            log("onApprove", data);
+            try {
+              const id = data?.orderId || currentOrderId;
+              const cap = await api(`/api/orders/${id}/capture`, "POST", {});
+              log(`✅ キャプチャ: ${cap.status}`, cap);
+            } catch (e) { log("キャプチャ失敗", e.data || errInfo(e)); }
+          },
+          onCancel: (data) => log("onCancel", data),
+          onError: (e) => log("onError", errInfo(e)),
+          onComplete: (data) => log("onComplete", data),
+        });
+        log("createBasicApplePayOneTimePaymentSession OK");
+
+        try { log("canMakePayments", await session.canMakePayments()); }
+        catch (e) { log("canMakePayments 失敗（続行）", errInfo(e)); }
+
+        $("pay").disabled = false;
+        $("pay").textContent = "Checkout";
+
+        $("pay").addEventListener("click", async () => {
+          const amount = String(Math.max(1, parseInt($("amount").value, 10) || 1));
+          const orderPromise = api("/api/orders", "POST", { amount, currencyCode: "JPY" })
+            .then((o) => { currentOrderId = o.id; log(`注文作成: ${o.id}`); return { orderId: o.id }; });
+          try {
+            // ユーザー操作内で同期的に start を呼ぶ（注文作成は Promise で渡す）
+            const r = await session.start({ presentationMode: "auto" }, orderPromise);
+            log("session.start 戻り値", r);
+          } catch (e) {
+            log("session.start エラー", errInfo(e));
+          }
+        });
+      } catch (e) {
+        $("pay").textContent = "初期化失敗";
+        log("初期化失敗: " + (e.message || e), e.data || errInfo(e));
+      }
+    })();
+  </script>
+</body>
+</html>
